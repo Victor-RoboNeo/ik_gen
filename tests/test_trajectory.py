@@ -68,6 +68,8 @@ def wrist_path(values, *, time_s=None, quaternion_sign=1):
     eef_names=np.array(["hand"]),
     eef_poses=poses,
     time_s=np.arange(len(values), dtype=float) if time_s is None else time_s,
+    coordinate_frame=np.asarray("world"),
+    pose_mode=np.asarray("absolute"),
   )
 
 

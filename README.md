@@ -83,7 +83,7 @@ python -m supermimic.ik_gen complete \
   --position-tolerance 0.003 --max-velocity 2 --edge-substeps 3
 ```
 
-示例还生成 `left_only.npz`，可以替换 `--trajectory` 来测试“只给左腕，补齐右腕和胸部”。示例的腕部四元数为 NaN，表示只约束位置，不约束朝向。已有文件默认拒绝覆盖；确认后可以在对应命令后加 `--force`。
+示例还生成 `left_only.npz`，可以替换 `--trajectory` 来测试“只给左腕，补齐右腕和胸部”。这些示例由 FK 生成 world 绝对位置，EEF 输入应标记 `pose_mode="absolute"`、`coordinate_frame="world"`；腕部四元数为 NaN，表示只约束位置，不约束朝向。已有文件默认拒绝覆盖；确认后可以在对应命令后加 `--force`。
 
 ## T1 全身配置库
 
@@ -150,7 +150,7 @@ python -m supermimic.ik_gen complete \
 
 ## 输入轨迹格式
 
-统一约定：位置用米，关节角用弧度；EEF 为 world 坐标；姿态为 `[qw, qx, qy, qz]`。`eef_poses` 最后一维依次为 `[x, y, z, qw, qx, qy, qz]`。每条轨迹必须提供严格递增的 `time_s[T]`，或一个正数标量 `fps`，不会猜测控制频率。
+统一约定：位置用米，关节角用弧度，姿态为 `[qw, qx, qy, qz]`。`eef_poses` 最后一维依次为 `[x, y, z, qw, qx, qy, qz]`；它表示相对偏移还是绝对位姿由下文标签决定。每条轨迹必须提供严格递增的 `time_s[T]`，或一个正数标量 `fps`，不会猜测控制频率。关节轨迹 `qpos`/`joint_pos` 的含义不变，补全输出始终为 world 绝对位姿。
 
 ### 已有关节轨迹，补齐 EEF
 
@@ -188,6 +188,32 @@ python -m supermimic.ik_gen complete \
 
 NPZ 必须包含 `eef_names[K]`、`eef_poses[T,K,7]` 和 `time_s[T]` 或 `fps`。可以只提供双腕，或只提供其中一个 EEF，其他部分由选定的全身配置补齐。
 
+未标记位姿模式的 EEF 输入默认是 `pose_mode="relative"`、`coordinate_frame="default_eef"`。default 指 `robot.neutral` 对应的末端 FK 位姿，已经包含模型默认/keyframe、`neutral_joints` 和 `locked_joints` 的设置，不会随着实测关节或轨迹上一帧变化。每个输入 EEF 按名字找自己的默认位姿，左右腕各有一个参考。
+
+每帧独立按 `T_world(t,e) = FK(robot.neutral)[e] @ deltaT(t,e)` 转换：`p_world = p0 + R0 @ dp`、`Q_world = Q0 * dQ`，四元数顺序为 wxyz。`dp` 是默认末端局部轴下的平移，`dQ` 是相对旋转；连续帧不会累计。零平移和单位四元数 `[1,0,0,0]` 表示停在默认末端位姿。
+
+最简相对输入，两只手分别沿自己的默认局部 x 轴往返 5 cm：
+
+```python
+import numpy as np
+
+time_s = np.arange(61) / 30.0
+delta = np.zeros((61, 2, 7))
+delta[..., 3] = 1.0
+delta[..., 0] = 0.05 * np.sin(np.pi * time_s[:, None])
+np.savez_compressed(
+  "t1_wrists_relative.npz",
+  eef_names=np.asarray(["left_wrist", "right_wrist"]),
+  eef_poses=delta,
+  time_s=time_s,
+  pose_mode="relative",
+  coordinate_frame="default_eef",
+  quaternion_order="wxyz",
+)
+```
+
+将前面的 `complete` 命令中 `--trajectory` 改为 `t1_wrists_relative.npz` 即可。已记录的 world 绝对位置应显式标记 `absolute`，例如只约束双腕位置：
+
 ```python
 import numpy as np
 
@@ -200,12 +226,38 @@ np.savez_compressed(
   eef_names=np.asarray(["left_wrist", "right_wrist"]),
   eef_poses=targets,
   fps=np.asarray(60.0),
+  pose_mode=np.asarray("absolute"),
   coordinate_frame=np.asarray("world"),
   quaternion_order=np.asarray("wxyz"),
 )
 ```
 
 想约束腕部姿态时，再填入 `targets[..., 3:]` 的 wxyz 四元数。一个 xyz 块必须全部有限或全部 NaN；一个四元数块也必须全部有限或全部 NaN。xyz 有值、四元数全 NaN 表示仅约束位置；整个 EEF 为 NaN 表示该帧不约束它。EEF-only 模式的每帧至少要有一项位置或朝向约束。
+
+旧输入已有 `coordinate_frame="world"` 时，仍按绝对位姿解释；旧 world 数据若没有任何标签，应补上 `pose_mode="absolute"` 和 `coordinate_frame="world"`。共享的 `normalize_eef_trajectory` 按 EEF 名字完成相对转换并保留 NaN 未约束项，搜索、重采样、补全和控制器运行都使用同一入口。规范输出标记为 `pose_mode="absolute"`、`coordinate_frame="world"`，不会在第二次读取时再次叠加默认末端位姿。
+
+可以先查看 world 目标，再运行前面的 `complete`：
+
+```python
+from supermimic.ik_gen import RobotModel
+from supermimic.ik_gen.trajectory import load_trajectory, normalize_eef_trajectory
+
+robot = RobotModel("src/supermimic/ik_gen/examples/t1.json")
+canonical = normalize_eef_trajectory(robot, load_trajectory("t1_wrists_relative.npz"))
+print(canonical["pose_mode"], canonical["coordinate_frame"], canonical["eef_poses"][0])
+```
+
+Fusion 的多路径搜索可在搜索前自动重采样到 30 Hz，无需额外的 `resample` 子命令；在当前项目根目录执行：
+
+```bash
+python -m supermimic.omni_ik search \
+  --robot src/supermimic/ik_gen/examples/t1.json \
+  --library outputs/ik_gen/t1_library_200k.npz \
+  --input t1_wrists_relative.npz --fps 30 \
+  --top-k 4 --candidates 8 --retrieval-count 32 \
+  --position-tolerance 0.01 --orientation-tolerance-deg 2 \
+  --output outputs/ik_gen/t1_searched_paths.npz
+```
 
 `--initial-qpos initial.npy` 将形状为 `[nq]` 的向量作为**第一帧硬约束**，必须已经满足第一帧 EEF。它不是一个允许瞬间跳转的初始化偏好；如果真实初始姿态与第一帧目标不同，应先添加有明确时间长度的过渡段。
 
@@ -220,7 +272,7 @@ np.savez_compressed(
 | `root_pos_w`、`root_quat_w` | 模型有浮动根时输出，分别为 `[T,3]` 的 world 位置与 `[T,4]` 的 wxyz 姿态 |
 | `qvel`、`qacc` | `[T, nv]`，通过相邻 qpos 在模型切空间中的差分估计 |
 | `time_s` | `[T]` |
-| `coordinate_frame`、`quaternion_order` | 显式标量字符串 `world`、`wxyz` |
+| `pose_mode`、`coordinate_frame`、`quaternion_order` | 显式标量字符串 `absolute`、`world`、`wxyz` |
 | `position_unit`、`joint_angle_unit` | 显式标量字符串 `m`、`rad` |
 | `eef_names`、`eef_poses` | 所有配置 EEF 的名称与 `[T,E,7]` 位姿 |
 | `target_eef_names`、`target_eef_poses` | 按完整 EEF 名单展开的目标，未指定项保留 NaN |

@@ -1,7 +1,8 @@
 """Complete EEF/whole-body trajectories without independently choosing IK branches.
 
-All poses are world-frame ``xyz + wxyz``. Missing constraints use complete NaN
-position/quaternion blocks. A successful result has passed every *sampled*
+Input EEF poses default to independent local offsets from the configured default
+pose. Canonical outputs are world-frame ``xyz + wxyz``. Missing constraints use
+complete NaN position/quaternion blocks. A successful result has passed every *sampled*
 configuration/edge check; this is a kinematic result, not dynamic certification.
 """
 
@@ -95,38 +96,118 @@ def _time(trajectory, frames):
   return result
 
 
-def _constraints(robot, trajectory, frames):
-  for key, allowed in [("coordinate_frame", "world"), ("quaternion_order", "wxyz")]:
-    if key in trajectory and str(np.asarray(trajectory[key]).item()) != allowed:
-      raise ValueError(f"{key} must be {allowed!r}; convert the input explicitly")
-  count = len(robot.eef_names)
-  target = np.full((frames, count, 7), np.nan)
+def normalize_eef_trajectory(robot, trajectory):
+  """Copy EEF targets into absolute world coordinates before IK or encoding.
+
+  Untagged inputs are local ``xyz + wxyz`` offsets, with each frame anchored
+  independently at ``robot.fk(robot.neutral)``: ``T_world = T_default @ delta``.
+  Offsets are not accumulated and the anchor never uses the measured/initial
+  configuration. Explicit ``coordinate_frame='world'`` retains the historical
+  absolute-input convention. Returned absolute/world tags make this idempotent.
+  """
+  result = dict(trajectory)
+
+  def convention(key, default):
+    if key not in trajectory:
+      return default
+    value = np.asarray(trajectory[key])
+    if value.ndim != 0:
+      raise ValueError(f"{key} must be a scalar string")
+    item = value.item()
+    return item.decode() if isinstance(item, bytes) else str(item)
+
+  mode = convention("pose_mode", None)
+  frame = convention("coordinate_frame", None)
+  order = convention("quaternion_order", "wxyz")
+  if order != "wxyz":
+    raise ValueError("quaternion_order must be 'wxyz'; convert the input explicitly")
+  if frame not in (None, "world", "default_eef"):
+    raise ValueError("coordinate_frame must be 'world' or 'default_eef'")
+  if mode is None:
+    mode = "absolute" if frame == "world" else "relative"
+  if mode not in ("relative", "absolute"):
+    raise ValueError("pose_mode must be 'relative' or 'absolute'")
+  expected = "default_eef" if mode == "relative" else "world"
+  if frame is not None and frame != expected:
+    raise ValueError(f"pose_mode={mode!r} requires coordinate_frame={expected!r}")
+  result.update(
+    pose_mode=np.asarray("absolute"),
+    coordinate_frame=np.asarray("world"),
+    quaternion_order=np.asarray("wxyz"),
+  )
   if "eef_poses" not in trajectory:
-    return target, np.zeros((frames, count), bool), np.zeros((frames, count), bool)
+    return result
   if "eef_names" not in trajectory:
     raise ValueError("eef_poses requires explicit eef_names")
   names = _names(trajectory["eef_names"])
   unknown = set(names) - set(robot.eef_names)
   if unknown:
     raise ValueError(f"Unknown EEF names: {sorted(unknown)}")
-  poses = np.asarray(trajectory["eef_poses"], dtype=float)
-  if poses.shape != (frames, len(names), 7):
-    raise ValueError(f"eef_poses must have shape ({frames}, {len(names)}, 7)")
+  poses = np.array(trajectory["eef_poses"], dtype=float, copy=True)
+  if poses.ndim != 3 or poses.shape[1:] != (len(names), 7):
+    raise ValueError(f"eef_poses must have shape (T, {len(names)}, 7)")
   if np.isinf(poses).any():
     raise ValueError("Use NaN for missing EEF blocks; infinity is invalid")
   for width, block in [(3, poses[..., :3]), (4, poses[..., 3:])]:
     finite = np.isfinite(block).sum(-1)
     if np.any((finite != 0) & (finite != width)):
       raise ValueError("Each EEF xyz/quaternion block must be all finite or all NaN")
+  for key, block in [
+    ("position_constraint_mask", poses[..., :3]),
+    ("orientation_constraint_mask", poses[..., 3:]),
+  ]:
+    if key in trajectory:
+      mask = np.asarray(trajectory[key])
+      if mask.shape != poses.shape[:2] or mask.dtype.kind != "b":
+        raise ValueError(f"{key} must be a boolean [T, E] array matching eef_poses")
+      block[~mask] = np.nan
+  pmask = np.isfinite(poses[..., :3]).all(-1)
+  omask = np.isfinite(poses[..., 3:]).all(-1)
+  if omask.any():
+    norms = np.linalg.norm(poses[..., 3:][omask], axis=-1)
+    if np.any(norms < 1e-12):
+      raise ValueError("A finite EEF quaternion cannot have zero norm")
+    poses[..., 3:][omask] /= norms[:, None]
+  if mode == "relative" and (pmask.any() or omask.any()):
+    from .kinematics import rotation, wxyz
+
+    default = robot.fk(robot.neutral)
+    for column, name in enumerate(names):
+      anchor = default[robot.eef_names.index(name)]
+      anchor_rotation = rotation(anchor[3:])
+      position = pmask[:, column]
+      orientation = omask[:, column]
+      if position.any():
+        poses[position, column, :3] = anchor[:3] + anchor_rotation.apply(
+          poses[position, column, :3]
+        )
+      if orientation.any():
+        poses[orientation, column, 3:] = wxyz(
+          anchor_rotation * rotation(poses[orientation, column, 3:])
+        )
+  result.update(
+    eef_names=np.asarray(names, dtype=str),
+    eef_poses=poses,
+    position_constraint_mask=pmask,
+    orientation_constraint_mask=omask,
+  )
+  return result
+
+
+def _constraints(robot, trajectory, frames):
+  trajectory = normalize_eef_trajectory(robot, trajectory)
+  count = len(robot.eef_names)
+  target = np.full((frames, count, 7), np.nan)
+  if "eef_poses" not in trajectory:
+    return target, np.zeros((frames, count), bool), np.zeros((frames, count), bool)
+  names = _names(trajectory["eef_names"])
+  poses = trajectory["eef_poses"]
+  if poses.shape != (frames, len(names), 7):
+    raise ValueError(f"eef_poses must have shape ({frames}, {len(names)}, 7)")
   for column, name in enumerate(names):
     target[:, robot.eef_names.index(name)] = poses[:, column]
   pmask = np.isfinite(target[..., :3]).all(-1)
   omask = np.isfinite(target[..., 3:]).all(-1)
-  if omask.any():
-    norms = np.linalg.norm(target[..., 3:][omask], axis=-1)
-    if np.any(norms < 1e-12):
-      raise ValueError("A finite EEF quaternion cannot have zero norm")
-    target[..., 3:][omask] /= norms[:, None]
   return target, pmask, omask
 
 
@@ -482,6 +563,7 @@ def complete_trajectory(
     "format": "supermimic-ik-trajectory-v1",
     "model_fingerprint": robot.fingerprint,
     "mode": "fk_completion" if supplied_qpos else "candidate_graph_ik",
+    "pose_mode": "absolute",
     "coordinate_frame": "world",
     "quaternion_order": "wxyz",
     "position_unit": "m",
@@ -505,6 +587,7 @@ def complete_trajectory(
     qacc=qacc,
     time_s=time_s,
     eef_poses=actual,
+    pose_mode=np.asarray("absolute"),
     coordinate_frame=np.asarray("world"),
     quaternion_order=np.asarray("wxyz"),
     position_unit=np.asarray("m"),

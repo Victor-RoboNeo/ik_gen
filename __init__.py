@@ -3,7 +3,10 @@
 No policy checkpoint, simulator control loop or robot SDK is started on import.
 """
 
-__all__ = ["RobotModel", "ConfigurationLibrary", "build_library", "complete_trajectory"]
+__all__ = [
+  "RobotModel", "ConfigurationLibrary", "build_library", "complete_trajectory",
+  "normalize_eef_trajectory",
+]
 
 
 def __getattr__(name):
@@ -18,8 +21,11 @@ def __getattr__(name):
       "ConfigurationLibrary": ConfigurationLibrary,
       "build_library": build_library,
     }[name]
-  if name == "complete_trajectory":
-    from .trajectory import complete_trajectory
+  if name in ("complete_trajectory", "normalize_eef_trajectory"):
+    from .trajectory import complete_trajectory, normalize_eef_trajectory
 
-    return complete_trajectory
+    return {
+      "complete_trajectory": complete_trajectory,
+      "normalize_eef_trajectory": normalize_eef_trajectory,
+    }[name]
   raise AttributeError(name)

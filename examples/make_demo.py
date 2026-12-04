@@ -65,6 +65,7 @@ def main():
   output.mkdir(parents=True, exist_ok=True)
   np.savez_compressed(output / "joints.npz", qpos=qpos, time_s=time_s)
   conventions = {
+    "pose_mode": np.asarray("absolute"),
     "coordinate_frame": np.asarray("world"),
     "quaternion_order": np.asarray("wxyz"),
   }
