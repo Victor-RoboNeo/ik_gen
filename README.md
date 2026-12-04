@@ -188,11 +188,11 @@ python -m supermimic.ik_gen complete \
 
 NPZ 必须包含 `eef_names[K]`、`eef_poses[T,K,7]` 和 `time_s[T]` 或 `fps`。可以只提供双腕，或只提供其中一个 EEF，其他部分由选定的全身配置补齐。
 
-未标记位姿模式的 EEF 输入默认是 `pose_mode="relative"`、`coordinate_frame="default_eef"`。default 指 `robot.neutral` 对应的末端 FK 位姿，已经包含模型默认/keyframe、`neutral_joints` 和 `locked_joints` 的设置，不会随着实测关节或轨迹上一帧变化。每个输入 EEF 按名字找自己的默认位姿，左右腕各有一个参考。
+未标记位姿模式的 EEF 输入默认是 `pose_mode="relative"`、`coordinate_frame="default_eef"`。default 指 `robot.neutral` 对应的末端 FK 位姿，已经包含模型默认/keyframe、`neutral_joints` 和 `locked_joints` 的设置。每个输入 EEF 按名字找自己的默认位姿，左右腕各有一个参考。锚点不使用实测关节或 `initial_qpos`。
 
-每帧独立按 `T_world(t,e) = FK(robot.neutral)[e] @ deltaT(t,e)` 转换：`p_world = p0 + R0 @ dp`、`Q_world = Q0 * dQ`，四元数顺序为 wxyz。`dp` 是默认末端局部轴下的平移，`dQ` 是相对旋转；连续帧不会累计。零平移和单位四元数 `[1,0,0,0]` 表示停在默认末端位姿。
+相对输入是逐帧增量。第一帧从默认末端出发，之后右乘到上一帧：`T_0 = FK(robot.neutral) @ delta_0`，`T_t = T_{t-1} @ delta_t`。平移在相乘前的末端局部轴下，`p_t = p_{t-1} + R_{t-1} @ dp_t`，`Q_t = Q_{t-1} * dQ_t`，四元数顺序为 wxyz。某一帧的 xyz 或四元数整块为 NaN 时，该分量保持未约束，也不推进对应的累计状态。零平移和单位四元数 `[1,0,0,0]` 表示相对上一帧不动。
 
-最简相对输入，两只手分别沿自己的默认局部 x 轴往返 5 cm：
+最简相对输入，两只手每帧沿自己的当前局部 x 轴前进 1 mm：
 
 ```python
 import numpy as np
@@ -200,7 +200,7 @@ import numpy as np
 time_s = np.arange(61) / 30.0
 delta = np.zeros((61, 2, 7))
 delta[..., 3] = 1.0
-delta[..., 0] = 0.05 * np.sin(np.pi * time_s[:, None])
+delta[..., 0] = 0.001
 np.savez_compressed(
   "t1_wrists_relative.npz",
   eef_names=np.asarray(["left_wrist", "right_wrist"]),

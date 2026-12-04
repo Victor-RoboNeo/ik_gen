@@ -1,7 +1,8 @@
 """Complete EEF/whole-body trajectories without independently choosing IK branches.
 
-Input EEF poses default to independent local offsets from the configured default
-pose. Canonical outputs are world-frame ``xyz + wxyz``. Missing constraints use
+Input EEF poses default to incremental local offsets from the configured default
+pose. Each EEF starts at that pose and then follows ``T_t = T_{t-1} @ delta_t``.
+Canonical outputs are world-frame ``xyz + wxyz``. Missing constraints use
 complete NaN position/quaternion blocks. A successful result has passed every *sampled*
 configuration/edge check; this is a kinematic result, not dynamic certification.
 """
@@ -13,6 +14,8 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
+
+from .kinematics import rotation, wxyz
 
 
 def _names(value):
@@ -96,14 +99,32 @@ def _time(trajectory, frames):
   return result
 
 
+def _compose_relative(anchor, deltas, position_mask, orientation_mask):
+  """Integrate ``T_t = T_{t-1} @ delta_t``, starting from one default pose.
+
+  A NaN position or quaternion block stays unconstrained and does not advance
+  that component. Translation uses the orientation from before this frame's
+  rotation increment.
+  """
+  running_position = np.array(anchor[:3], dtype=float, copy=True)
+  running_rotation = rotation(anchor[3:])
+  for frame in range(len(deltas)):
+    if position_mask[frame]:
+      running_position = running_position + running_rotation.apply(deltas[frame, :3])
+      deltas[frame, :3] = running_position
+    if orientation_mask[frame]:
+      running_rotation = running_rotation * rotation(deltas[frame, 3:])
+      deltas[frame, 3:] = wxyz(running_rotation)
+
+
 def normalize_eef_trajectory(robot, trajectory):
   """Copy EEF targets into absolute world coordinates before IK or encoding.
 
-  Untagged inputs are local ``xyz + wxyz`` offsets, with each frame anchored
-  independently at ``robot.fk(robot.neutral)``: ``T_world = T_default @ delta``.
-  Offsets are not accumulated and the anchor never uses the measured/initial
-  configuration. Explicit ``coordinate_frame='world'`` retains the historical
-  absolute-input convention. Returned absolute/world tags make this idempotent.
+  Untagged inputs are incremental local ``xyz + wxyz`` offsets. Each EEF starts
+  at ``robot.fk(robot.neutral)`` and then follows ``T_t = T_{t-1} @ delta_t``.
+  The anchor never uses the measured or initial configuration. Explicit
+  ``coordinate_frame='world'`` retains the historical absolute-input convention.
+  Returned absolute/world tags make this idempotent.
   """
   result = dict(trajectory)
 
@@ -169,22 +190,10 @@ def normalize_eef_trajectory(robot, trajectory):
       raise ValueError("A finite EEF quaternion cannot have zero norm")
     poses[..., 3:][omask] /= norms[:, None]
   if mode == "relative" and (pmask.any() or omask.any()):
-    from .kinematics import rotation, wxyz
-
     default = robot.fk(robot.neutral)
     for column, name in enumerate(names):
       anchor = default[robot.eef_names.index(name)]
-      anchor_rotation = rotation(anchor[3:])
-      position = pmask[:, column]
-      orientation = omask[:, column]
-      if position.any():
-        poses[position, column, :3] = anchor[:3] + anchor_rotation.apply(
-          poses[position, column, :3]
-        )
-      if orientation.any():
-        poses[orientation, column, 3:] = wxyz(
-          anchor_rotation * rotation(poses[orientation, column, 3:])
-        )
+      _compose_relative(anchor, poses[:, column], pmask[:, column], omask[:, column])
   result.update(
     eef_names=np.asarray(names, dtype=str),
     eef_poses=poses,

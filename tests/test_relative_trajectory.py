@@ -109,10 +109,11 @@ class RelativeNormalizationTests(unittest.TestCase):
     self.assertEqual(subset["eef_poses"].shape, (1, 1, 7))
     np.testing.assert_allclose(subset["eef_poses"][0, 0, :3], [-2, 4, 0.7])
 
-  def test_frames_are_offsets_from_default_and_never_accumulated(self):
+  def test_frames_accumulate_from_the_default_pose(self):
     source = relative_poses(["left"], [[[0.1, 0, 0]], [[0.1, 0, 0]], [[0.2, 0, 0]]])
     result = normalize_eef_trajectory(AnchorRobot(), source)
-    np.testing.assert_allclose(result["eef_poses"][:, 0, :3], [[1, 2.1, 3], [1, 2.1, 3], [1, 2.2, 3]])
+    # Left default is Rz(90), so each local +x step advances world +y.
+    np.testing.assert_allclose(result["eef_poses"][:, 0, :3], [[1, 2.1, 3], [1, 2.2, 3], [1, 2.4, 3]])
 
   def test_position_and_orientation_nan_blocks_are_independent(self):
     robot = AnchorRobot()
@@ -203,8 +204,8 @@ class RelativeSearchIntegrationTests(unittest.TestCase):
     initial = np.asarray([2.0])
     complete = complete_trajectory(self.robot, source, self.library, initial_qpos=initial)
     searched = search_trajectories(self.robot, source, self.library, top_k=1, initial_qpos=initial)
-    np.testing.assert_allclose(complete["qpos"][:, 0], [2, 2.1])
-    np.testing.assert_allclose(searched["qpos"][0, :, 0], [2, 2.1])
+    np.testing.assert_allclose(complete["qpos"][:, 0], [2, 3.1])
+    np.testing.assert_allclose(searched["qpos"][0, :, 0], [2, 3.1])
     # Zero relative pose is still world q=1 even when an incompatible initial q=2 is supplied.
     zero = relative_poses(["hand"], [[[0, 0, 0]]])
     with self.assertRaisesRegex(ValueError, "initial_qpos.*does not satisfy"):
