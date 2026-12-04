@@ -1,0 +1,24 @@
+{
+  "description": "Independent seven-DOF example; collision checking is disabled for this small kinematics demo.",
+  "model_path": "dual_arm.xml",
+  "end_effectors": {
+    "left": {"site": "left_tcp"},
+    "right": {"site": "right_tcp"},
+    "chest": {"body": "torso", "position": [0, 0, 0.1]}
+  },
+  "active_joints": [
+    "waist_yaw",
+    "left_shoulder_yaw", "left_shoulder_pitch", "left_elbow",
+    "right_shoulder_yaw", "right_shoulder_pitch", "right_elbow"
+  ],
+  "neutral_joints": {
+    "waist_yaw": 0,
+    "left_shoulder_yaw": 0.25,
+    "left_shoulder_pitch": 0.1,
+    "left_elbow": 0.9,
+    "right_shoulder_yaw": -0.25,
+    "right_shoulder_pitch": 0.1,
+    "right_elbow": 0.9
+  },
+  "collision_check": false
+}

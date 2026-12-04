@@ -1,0 +1,272 @@
+"""Command line entry point for offline IK library construction/completion."""
+
+from __future__ import annotations
+
+import os
+
+# This program only needs kinematics. Avoid initializing an EGL renderer.
+os.environ.setdefault("MUJOCO_GL", "disable")
+
+import argparse
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+
+def _parser():
+  parser = argparse.ArgumentParser(
+    description="Build a finite whole-body configuration library and complete EEF trajectories."
+  )
+  commands = parser.add_subparsers(dest="command", required=True)
+  inspect = commands.add_parser(
+    "inspect", help="Inspect model names and neutral EEF poses"
+  )
+  inspect.add_argument("--config", required=True, type=Path)
+
+  build = commands.add_parser("build", help="Build an offline configuration library")
+  build.add_argument("--config", required=True, type=Path)
+  build.add_argument("--output", required=True, type=Path)
+  build.add_argument(
+    "--samples",
+    type=int,
+    default=200000,
+    help="Requested retained configurations, not sampling attempts (default: 200000)",
+  )
+  build.add_argument(
+    "--max-attempts", type=int, help="Sampling budget; default: 20 times --samples"
+  )
+  build.add_argument("--voxel-size", type=float, default=0.05, metavar="METRES")
+  build.add_argument("--max-per-cell", type=int, default=8)
+  build.add_argument("--min-joint-distance", type=float, default=0.05)
+  build.add_argument("--seed", type=int, default=0)
+  build.add_argument("--force", action="store_true", help="Replace an existing output")
+
+  complete = commands.add_parser(
+    "complete", help="Complete an existing joint or partial EEF trajectory"
+  )
+  complete.add_argument("--config", required=True, type=Path)
+  complete.add_argument("--trajectory", required=True, type=Path)
+  complete.add_argument(
+    "--library",
+    type=Path,
+    help="Required for EEF-only input; optional for joint/FK input",
+  )
+  complete.add_argument("--output", required=True, type=Path)
+  complete.add_argument(
+    "--clip", type=int, help="Zero-based clip index for a motion directory"
+  )
+  complete.add_argument("--candidates", type=int, default=8)
+  complete.add_argument("--retrieval-count", type=int, default=32)
+  complete.add_argument(
+    "--position-tolerance", type=float, default=0.01, metavar="METRES"
+  )
+  complete.add_argument(
+    "--orientation-tolerance-deg", type=float, default=2.0, metavar="DEGREES"
+  )
+  complete.add_argument(
+    "--max-velocity",
+    type=float,
+    help="Positive scalar limit for every tangent DOF (rad/s or m/s)",
+  )
+  complete.add_argument(
+    "--max-acceleration",
+    type=float,
+    help="Positive scalar limit for every tangent DOF (rad/s^2 or m/s^2)",
+  )
+  complete.add_argument(
+    "--edge-substeps",
+    type=int,
+    default=3,
+    help="Number of interior checks per inter-frame segment (default: 3)",
+  )
+  complete.add_argument(
+    "--initial-qpos",
+    type=Path,
+    help="A .npy nq-vector fixing frame zero; must already satisfy its targets",
+  )
+  complete.add_argument(
+    "--force", action="store_true", help="Replace an existing output"
+  )
+  return parser
+
+
+def _json_default(value):
+  if isinstance(value, Path):
+    return str(value)
+  if hasattr(value, "tolist"):
+    return value.tolist()
+  raise TypeError(f"Cannot encode {type(value).__name__} as JSON")
+
+
+def _print_json(value):
+  print(
+    json.dumps(
+      value, ensure_ascii=False, indent=2, allow_nan=False, default=_json_default
+    ),
+    flush=True,
+  )
+
+
+def _output_path(output, inputs, force):
+  output = output.expanduser().resolve()
+  if output.suffix.lower() != ".npz":
+    raise ValueError("--output must end in .npz")
+  for name, path in inputs.items():
+    if path is not None and path.expanduser().resolve() == output:
+      raise ValueError(f"--output must differ from {name}: {output}")
+  if output.exists() and not force:
+    raise FileExistsError(f"Refusing to overwrite: {output}; pass --force explicitly")
+  return output
+
+
+def _save_result(output, result, force):
+  import numpy as np
+
+  arrays = {name: np.asarray(value) for name, value in result.items()}
+  unsafe = [name for name, value in arrays.items() if value.dtype.hasobject]
+  if unsafe:
+    raise ValueError(f"Output contains unsupported object arrays: {unsafe}")
+  output.parent.mkdir(parents=True, exist_ok=True)
+  temporary = None
+  try:
+    with tempfile.NamedTemporaryFile(
+      mode="wb",
+      dir=output.parent,
+      prefix=f".{output.name}.",
+      suffix=".pending",
+      delete=False,
+    ) as stream:
+      temporary = Path(stream.name)
+      np.savez_compressed(stream, **arrays)
+      stream.flush()
+      os.fsync(stream.fileno())
+    if force:
+      os.replace(temporary, output)
+    else:
+      # Publish without replacing a file created by another process meanwhile.
+      os.link(temporary, output)
+  finally:
+    if temporary is not None:
+      temporary.unlink(missing_ok=True)
+
+
+def _run(args):
+  import numpy as np
+
+  from .kinematics import RobotModel
+
+  robot = RobotModel(args.config.expanduser())
+  if args.command == "inspect":
+    okay, reason = robot.valid(robot.neutral)
+    _print_json(
+      {
+        "model": robot.manifest,
+        "neutral_qpos": robot.neutral,
+        "neutral_eef_poses": robot.fk(robot.neutral),
+        "neutral_valid": okay,
+        "neutral_validity_reason": reason,
+      }
+    )
+    return 0
+  if args.command == "build":
+    from .library import build_library
+
+    output = _output_path(args.output, {"--config": args.config}, args.force)
+    metadata = build_library(
+      robot,
+      output,
+      samples=args.samples,
+      seed=args.seed,
+      max_attempts=args.max_attempts,
+      voxel_size=args.voxel_size,
+      max_per_cell=args.max_per_cell,
+      min_joint_distance=args.min_joint_distance,
+      progress=lambda event: print(json.dumps(event, allow_nan=False), flush=True),
+      force=args.force,
+    )
+    _print_json({"output": output, "metadata": metadata})
+    if not metadata["target_reached"]:
+      print(
+        f"Partial library saved: {metadata['kept']}/{metadata['requested_samples']} "
+        "retained configurations. Increase --max-attempts or review sampling/voxel bounds.",
+        file=sys.stderr,
+      )
+      return 3
+    return 0
+
+  from .library import ConfigurationLibrary
+  from .trajectory import complete_trajectory, load_trajectory
+
+  output = _output_path(
+    args.output,
+    {
+      "--config": args.config,
+      "--trajectory": args.trajectory,
+      "--library": args.library,
+      "--initial-qpos": args.initial_qpos,
+    },
+    args.force,
+  )
+  trajectory = load_trajectory(args.trajectory.expanduser(), clip=args.clip)
+  library = (
+    ConfigurationLibrary.load(args.library.expanduser(), robot)
+    if args.library is not None
+    else None
+  )
+  initial = None
+  if args.initial_qpos is not None:
+    if args.initial_qpos.suffix.lower() != ".npy":
+      raise ValueError("--initial-qpos must be a .npy vector, not a trajectory archive")
+    initial = np.load(args.initial_qpos.expanduser(), allow_pickle=False)
+  result = complete_trajectory(
+    robot,
+    trajectory,
+    library,
+    candidates=args.candidates,
+    retrieval_count=args.retrieval_count,
+    position_tolerance=args.position_tolerance,
+    orientation_tolerance=np.deg2rad(args.orientation_tolerance_deg),
+    max_velocity=args.max_velocity,
+    max_acceleration=args.max_acceleration,
+    edge_substeps=args.edge_substeps,
+    initial_qpos=initial,
+  )
+  _save_result(output, result, args.force)
+  report = {"output": output, "metadata": json.loads(result["metadata_json"].item())}
+  for source, destination, scale in [
+    ("position_error_m", "maximum_constrained_position_error_m", 1.0),
+    (
+      "orientation_error_rad",
+      "maximum_constrained_orientation_error_deg",
+      180.0 / np.pi,
+    ),
+  ]:
+    values = result[source]
+    report[destination] = (
+      float(np.nanmax(values) * scale) if np.isfinite(values).any() else None
+    )
+  _print_json(report)
+  return 0
+
+
+def main(argv=None):
+  args = _parser().parse_args(argv)
+  try:
+    return _run(args)
+  except KeyboardInterrupt:
+    print("Interrupted; no incomplete result was published.", file=sys.stderr)
+    return 130
+  except KeyError as error:
+    print(
+      f"ik_gen: missing required configuration/trajectory field: {error}",
+      file=sys.stderr,
+    )
+    return 2
+  except (ValueError, RuntimeError, OSError, ImportError) as error:
+    print(f"ik_gen: {error}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+  sys.exit(main())

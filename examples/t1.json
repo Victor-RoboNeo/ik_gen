@@ -1,0 +1,24 @@
+{
+  "description": "T1 whole-body kinematic library: planar chassis, torso and both arms. Head and grippers stay at model neutral. Adjust chassis ranges to the actual task.",
+  "model_path": "../../../../../models/astribot_t1/model/mjcf/robot/t1_kinematic.xml",
+  "active_joints": [
+    "astribot_chassis_x", "astribot_chassis_y", "astribot_chassis_zrot",
+    "astribot_torso_joint_1", "astribot_torso_joint_2", "astribot_torso_joint_3", "astribot_torso_joint_4",
+    "astribot_arm_left_joint_1", "astribot_arm_left_joint_2", "astribot_arm_left_joint_3", "astribot_arm_left_joint_4", "astribot_arm_left_joint_5", "astribot_arm_left_joint_6", "astribot_arm_left_joint_7",
+    "astribot_arm_right_joint_1", "astribot_arm_right_joint_2", "astribot_arm_right_joint_3", "astribot_arm_right_joint_4", "astribot_arm_right_joint_5", "astribot_arm_right_joint_6", "astribot_arm_right_joint_7"
+  ],
+  "joint_ranges": {
+    "astribot_chassis_x": [-1.5, 1.5],
+    "astribot_chassis_y": [-1.5, 1.5],
+    "astribot_chassis_zrot": [-3.141592653589793, 3.141592653589793]
+  },
+  "end_effectors": {
+    "left_wrist": {"site": "arm_left_tool"},
+    "right_wrist": {"site": "arm_right_tool"},
+    "chest": {"body": "astribot_torso_link_4"},
+    "waist": {"body": "astribot_torso_link_2"},
+    "base": {"body": "chassis_base"}
+  },
+  "collision_check": true,
+  "penetration_tolerance": 0.001
+}
