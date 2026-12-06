@@ -40,7 +40,7 @@ def _parser():
   build.add_argument("--max-per-cell", type=int, default=8)
   build.add_argument("--min-joint-distance", type=float, default=0.05)
   build.add_argument("--seed", type=int, default=0)
-  build.add_argument("--force", action="store_true", help="Replace an existing output")
+  build.add_argument("--overwrite", action="store_true", help="Replace an existing output")
 
   complete = commands.add_parser(
     "complete", help="Complete an existing joint or partial EEF trajectory"
@@ -96,7 +96,7 @@ def _parser():
     help="A .npy nq-vector fixing frame zero; must already satisfy its targets",
   )
   complete.add_argument(
-    "--force", action="store_true", help="Replace an existing output"
+    "--overwrite", action="store_true", help="Replace an existing output"
   )
   return parser
 
@@ -126,7 +126,7 @@ def _output_path(output, inputs, force):
     if path is not None and path.expanduser().resolve() == output:
       raise ValueError(f"--output must differ from {name}: {output}")
   if output.exists() and not force:
-    raise FileExistsError(f"Refusing to overwrite: {output}; pass --force explicitly")
+    raise FileExistsError(f"Refusing to overwrite: {output}; pass --overwrite explicitly")
   return output
 
 
@@ -186,7 +186,7 @@ def _complete_directory(args, complete):
         "--library": args.library,
         "--initial-qpos": args.initial_qpos,
       },
-      args.force,
+      args.overwrite,
     )
     for path in inputs
   ]
@@ -212,7 +212,7 @@ def _complete_directory(args, complete):
         whole_trajectory=True,
       )
       result["metadata_json"] = np.asarray(json.dumps(info, allow_nan=False))
-      _save_result(destination, result, args.force)
+      _save_result(destination, result, args.overwrite)
       succeeded += 1
       _print_json(
         {
@@ -261,7 +261,7 @@ def _run(args):
   if args.command == "build":
     from .library import build_library
 
-    output = _output_path(args.output, {"--config": args.config}, args.force)
+    output = _output_path(args.output, {"--config": args.config}, args.overwrite)
     metadata = build_library(
       robot,
       output,
@@ -272,7 +272,7 @@ def _run(args):
       max_per_cell=args.max_per_cell,
       min_joint_distance=args.min_joint_distance,
       progress=lambda event: print(json.dumps(event, allow_nan=False), flush=True),
-      force=args.force,
+      force=args.overwrite,
     )
     _print_json({"output": output, "metadata": metadata})
     if not metadata["target_reached"]:
@@ -325,11 +325,11 @@ def _run(args):
       "--library": args.library,
       "--initial-qpos": args.initial_qpos,
     },
-    args.force,
+    args.overwrite,
   )
   trajectory = load_trajectory(trajectory_path, clip=args.clip)
   result = complete(trajectory)
-  _save_result(output, result, args.force)
+  _save_result(output, result, args.overwrite)
   report = {"output": output, "metadata": json.loads(result["metadata_json"].item())}
   for source, destination, scale in [
     ("position_error_m", "maximum_constrained_position_error_m", 1.0),

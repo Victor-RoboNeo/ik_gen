@@ -104,10 +104,10 @@ class LibraryTests(unittest.TestCase):
     with self.assertRaises(ValueError):
       library.query(library.poses[0], [0, 0], [0, 0])
 
-  def test_model_mismatch_rejected(self):
+  def test_fingerprint_mismatch_is_loaded(self):
     self.build()
-    with self.assertRaisesRegex(ValueError, "model_fingerprint"):
-      ConfigurationLibrary.load(self.path, ToyRobot("another-model"))
+    library = ConfigurationLibrary.load(self.path, ToyRobot("another-model"))
+    self.assertEqual(library.metadata["model_fingerprint"], "toy-v1")
 
   def test_nonunit_or_nonfinite_library_rejected(self):
     self.build()

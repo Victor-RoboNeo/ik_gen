@@ -1,6 +1,6 @@
 {
   "description": "T1 home pose, 18 DOF: torso 4 + left arm 7 + right arm 7. Chassis, head and grippers are fixed in the MJCF.",
-  "model_path": "../../../../../dataset/umi_bimanual_cloth_folding/bi_home/robot/t1_bi_home.xml",
+  "model_path": "../../../../../models/astribot_t1/model/mjcf/robot/t1_kinematic.xml",
   "active_joints": [
     "astribot_torso_joint_1",
     "astribot_torso_joint_2",
@@ -50,7 +50,5 @@
     }
   },
   "collision_check": true,
-  "penetration_tolerance": 0.0013,
-  "velocity_limits": 3.0,
-  "acceleration_limits": 30.0
+  "penetration_tolerance": 0.0013
 }

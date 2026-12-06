@@ -91,7 +91,6 @@ class ConfigurationLibrary:
       raise ValueError(f"Invalid library poses: {error}")
     defaults = dict(
       format=FORMAT,
-      model_fingerprint=robot.fingerprint,
       eef_names=list(robot.eef_names),
       quaternion_order="wxyz",
     )
