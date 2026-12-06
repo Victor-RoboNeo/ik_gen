@@ -46,13 +46,23 @@ def _parser():
     "complete", help="Complete an existing joint or partial EEF trajectory"
   )
   complete.add_argument("--config", required=True, type=Path)
-  complete.add_argument("--trajectory", required=True, type=Path)
+  complete.add_argument(
+    "--trajectory",
+    required=True,
+    type=Path,
+    help="One NPZ, a named-joint motion directory, or a folder of complete NPZ trajectories",
+  )
   complete.add_argument(
     "--library",
     type=Path,
     help="Required for EEF-only input; optional for joint/FK input",
   )
-  complete.add_argument("--output", required=True, type=Path)
+  complete.add_argument(
+    "--output",
+    required=True,
+    type=Path,
+    help="Output NPZ for one trajectory, or output folder for a trajectory folder",
+  )
   complete.add_argument(
     "--clip", type=int, help="Zero-based clip index for a motion directory"
   )
@@ -151,6 +161,85 @@ def _save_result(output, result, force):
       temporary.unlink(missing_ok=True)
 
 
+def _complete_directory(args, complete):
+  import numpy as np
+
+  from .trajectory import load_trajectory
+
+  source = args.trajectory.expanduser().resolve()
+  output = args.output.expanduser().resolve()
+  if args.clip is not None:
+    raise ValueError("--clip applies only to a named-joint motion directory")
+  if source == output or source in output.parents or output in source.parents:
+    raise ValueError("Input and output trajectory directories must be separate")
+  if output.exists() and not output.is_dir():
+    raise ValueError("Directory input requires an output directory")
+  inputs = sorted(source.rglob("*.npz"))
+  if not inputs:
+    raise ValueError(f"No NPZ trajectories found in: {source}")
+  outputs = [
+    _output_path(
+      output / path.relative_to(source),
+      {
+        "--config": args.config,
+        "--trajectory": path,
+        "--library": args.library,
+        "--initial-qpos": args.initial_qpos,
+      },
+      args.force,
+    )
+    for path in inputs
+  ]
+  succeeded, failures = 0, []
+  for path, destination in zip(inputs, outputs, strict=True):
+    try:
+      trajectory = load_trajectory(path)
+      source_info = json.loads(str(trajectory.get("metadata_json", "{}")))
+      source_id = next(
+        (
+          str(np.asarray(value).item())
+          for key in ("pipeline_source_id", "source_id")
+          if (value := trajectory.get(key, source_info.get(key))) is not None
+        ),
+        path.relative_to(source).with_suffix("").as_posix(),
+      )
+      result = complete(trajectory)
+      info = json.loads(result["metadata_json"].item())
+      info.update(
+        source_id=source_id,
+        pipeline_source_id=source_id,
+        source_trajectory=str(path),
+        whole_trajectory=True,
+      )
+      result["metadata_json"] = np.asarray(json.dumps(info, allow_nan=False))
+      _save_result(destination, result, args.force)
+      succeeded += 1
+      _print_json(
+        {
+          "input": path,
+          "output": destination,
+          "source_id": source_id,
+          "status": "completed",
+        }
+      )
+    except (KeyError, ValueError, RuntimeError, OSError, ImportError) as error:
+      failure = {"input": path, "error_type": type(error).__name__, "error": str(error)}
+      failures.append(failure)
+      _print_json(dict(failure, status="failed"))
+  _print_json(
+    {
+      "status": "completed" if not failures else "failed",
+      "input_directory": source,
+      "output_directory": output,
+      "total": len(inputs),
+      "succeeded": succeeded,
+      "failed": len(failures),
+      "failures": failures,
+    }
+  )
+  return 2 if failures else 0
+
+
 def _run(args):
   import numpy as np
 
@@ -198,17 +287,6 @@ def _run(args):
   from .library import ConfigurationLibrary
   from .trajectory import complete_trajectory, load_trajectory
 
-  output = _output_path(
-    args.output,
-    {
-      "--config": args.config,
-      "--trajectory": args.trajectory,
-      "--library": args.library,
-      "--initial-qpos": args.initial_qpos,
-    },
-    args.force,
-  )
-  trajectory = load_trajectory(args.trajectory.expanduser(), clip=args.clip)
   library = (
     ConfigurationLibrary.load(args.library.expanduser(), robot)
     if args.library is not None
@@ -219,19 +297,38 @@ def _run(args):
     if args.initial_qpos.suffix.lower() != ".npy":
       raise ValueError("--initial-qpos must be a .npy vector, not a trajectory archive")
     initial = np.load(args.initial_qpos.expanduser(), allow_pickle=False)
-  result = complete_trajectory(
-    robot,
-    trajectory,
-    library,
-    candidates=args.candidates,
-    retrieval_count=args.retrieval_count,
-    position_tolerance=args.position_tolerance,
-    orientation_tolerance=np.deg2rad(args.orientation_tolerance_deg),
-    max_velocity=args.max_velocity,
-    max_acceleration=args.max_acceleration,
-    edge_substeps=args.edge_substeps,
-    initial_qpos=initial,
+  def complete(trajectory):
+    return complete_trajectory(
+      robot,
+      trajectory,
+      library,
+      candidates=args.candidates,
+      retrieval_count=args.retrieval_count,
+      position_tolerance=args.position_tolerance,
+      orientation_tolerance=np.deg2rad(args.orientation_tolerance_deg),
+      max_velocity=args.max_velocity,
+      max_acceleration=args.max_acceleration,
+      edge_substeps=args.edge_substeps,
+      initial_qpos=initial,
+    )
+
+  trajectory_path = args.trajectory.expanduser()
+  if trajectory_path.is_dir() and not any(
+    (trajectory_path / name).exists() for name in ("joint_names.json", "joint_pos.npy")
+  ):
+    return _complete_directory(args, complete)
+  output = _output_path(
+    args.output,
+    {
+      "--config": args.config,
+      "--trajectory": args.trajectory,
+      "--library": args.library,
+      "--initial-qpos": args.initial_qpos,
+    },
+    args.force,
   )
+  trajectory = load_trajectory(trajectory_path, clip=args.clip)
+  result = complete(trajectory)
   _save_result(output, result, args.force)
   report = {"output": output, "metadata": json.loads(result["metadata_json"].item())}
   for source, destination, scale in [

@@ -152,6 +152,28 @@ python -m supermimic.ik_gen complete \
 
 统一约定：位置用米，关节角用弧度，姿态为 `[qw, qx, qy, qz]`。`eef_poses` 最后一维依次为 `[x, y, z, qw, qx, qy, qz]`；它表示相对偏移还是绝对位姿由下文标签决定。每条轨迹必须提供严格递增的 `time_s[T]`，或一个正数标量 `fps`，不会猜测控制频率。关节轨迹 `qpos`/`joint_pos` 的含义不变，补全输出始终为 world 绝对位姿。
 
+### 批量处理完整轨迹目录
+
+将每条原始完整轨迹存为一个 NPZ，再把目录传给 `--trajectory`，同时将 `--output` 指向独立的输出目录：
+
+```bash
+python -m supermimic.ik_gen complete \
+  --config src/supermimic/ik_gen/examples/t1.json \
+  --library outputs/ik_gen/t1_library_200k.npz \
+  --trajectory trajectory/full_episodes \
+  --output outputs/ik_gen/completed_episodes \
+  --candidates 8 --retrieval-count 32 \
+  --position-tolerance 0.01 --orientation-tolerance-deg 2
+```
+
+命令递归读取目录中的 `.npz`，每条输入只调用一次完整 IK 求解，保留全部帧和输入时间轴，不提前切成 2 秒或 61 帧片段，也不自动重采样。每源输出一个 NPZ，并保留相对路径，例如 `full_episodes/train/episode_001.npz` 对应 `completed_episodes/train/episode_001.npz`。
+
+`complete` 当前为每源输出**一条**通过检查的关节路径，`qpos` 形状为 `[T,nq]`；`--candidates` 是每帧搜索候选数量，不是最终输出路径数量。需要保留同一目标的多条完整候选路径时，使用下文 Fusion 的 `omni_ik search --top-k`，其 `qpos` 为 `[P,T,nq]`。
+
+目录输出的 `metadata_json` 包含 `source_id`、`pipeline_source_id`、`source_trajectory` 和 `whole_trajectory=true`。源 ID 沿用输入字段或 metadata 中的源 ID，未提供时使用相对于输入目录、去掉后缀的路径。
+
+输出目录可直接交给 Fusion 的 `train-world-model` 和 `train-policy` 的 `--dataset`，同时提供对应 `--robot-config`。训练加载完整轨迹后，按源轨迹和候选路径分别建立连续窗口；不跨源或跨候选拼接，也不导出合并的 `transitions.npz`。同一批训练轨迹应采用一致的固定采样频率。
+
 ### 已有关节轨迹，补齐 EEF
 
 NPZ 包含以下任一种：
@@ -182,7 +204,7 @@ python -m supermimic.ik_gen complete \
   --output outputs/ik_gen/t1_clip0_completed.npz
 ```
 
-`--clip` 从 0 开始，仅用于 motion 目录，不用于 NPZ。
+`--clip` 从 0 开始，仅用于上述 named-joint motion 目录，不用于单个 NPZ 或 NPZ 批处理目录。
 
 ### 只有部分 EEF 轨迹，反解全身
 
@@ -263,7 +285,7 @@ python -m supermimic.omni_ik search \
 
 ## 输出与检查
 
-结果为压缩 NPZ，核心字段：
+`complete` 每源的结果为一个压缩 NPZ，以下字段描述其单条完整路径：
 
 | 字段 | 形状/内容 |
 | --- | --- |
@@ -313,6 +335,8 @@ PY
 配置与分段核查仅覆盖运动学约束和模型内静态碰撞，**不证明动态平衡、接触力、重力补偿或电机力矩可行**。当前输出也不是可直接驱动真机的安全认证。对于底盘和躯干的大范围运动，应在下游仿真或动力学检查中进一步验证。
 
 `complete` 找不到达标候选、连续连接失败或输入不一致时，打印具体帧/原因并以非零退出，不保存部分轨迹。默认不覆盖现有文件；`--force` 显式覆盖。成功结果先写临时文件，再原子发布。库记录模型指纹，换了模型、EEF 配置或采样范围后不能静默复用不匹配的旧库，应重新建库。
+
+NPZ 目录模式按源报告成功或失败；某源失败不会保存该源的部分路径，其他源继续处理。最终打印批次汇总，只要有失败就以退出码 **2** 返回；成功源的完整结果保留在输出目录中。
 
 模型指纹使用编译后完整 MJB，严格绑定当前 MuJoCo 模型。更换 MuJoCo 版本或移动资产解析路径后，即使名称相同也可能需要重新建库。`inspect` 的 `collision_enabled_geoms` 会显示模型实际启用了多少个碰撞几何；零个几何不代表已经通过自碰撞检查。
 
