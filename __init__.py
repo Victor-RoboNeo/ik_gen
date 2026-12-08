@@ -5,7 +5,7 @@ No policy checkpoint, simulator control loop or robot SDK is started on import.
 
 __all__ = [
   "RobotModel", "ConfigurationLibrary", "build_library", "complete_trajectory",
-  "normalize_eef_trajectory",
+  "normalize_eef_trajectory", "trans",
 ]
 
 
@@ -28,4 +28,8 @@ def __getattr__(name):
       "complete_trajectory": complete_trajectory,
       "normalize_eef_trajectory": normalize_eef_trajectory,
     }[name]
+  if name == "trans":
+    from .trans import trans
+
+    return trans
   raise AttributeError(name)

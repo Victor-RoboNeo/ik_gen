@@ -98,6 +98,29 @@ def _parser():
   complete.add_argument(
     "--overwrite", action="store_true", help="Replace an existing output"
   )
+
+  convert = commands.add_parser(
+    "trans",
+    help="Convert relative-pose HDF5 episodes into search NPZ trajectories",
+  )
+  convert.add_argument(
+    "--input",
+    required=True,
+    type=Path,
+    help="One .h5 episode, or a directory of .h5 episodes",
+  )
+  convert.add_argument(
+    "--keys",
+    required=True,
+    nargs="+",
+    help="HDF5 pose datasets, for example: --keys left_pose right_pose",
+  )
+  convert.add_argument(
+    "--output",
+    type=Path,
+    help="Output .npz for one file, or a directory for a folder of episodes",
+  )
+  convert.add_argument("--force", action="store_true", help="Replace an existing output")
   return parser
 
 
@@ -347,9 +370,25 @@ def _run(args):
   return 0
 
 
+def _run_trans(args):
+  from .trans import trans
+
+  written = trans(args.input, args.keys, args.output, force=args.force)
+  _print_json(
+    {
+      "status": "converted",
+      "count": len(written),
+      "output": written[0] if len(written) == 1 else written,
+    }
+  )
+  return 0
+
+
 def main(argv=None):
   args = _parser().parse_args(argv)
   try:
+    if args.command == "trans":
+      return _run_trans(args)
     return _run(args)
   except KeyboardInterrupt:
     print("Interrupted; no incomplete result was published.", file=sys.stderr)
