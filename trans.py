@@ -7,15 +7,32 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 # Pico logs store a local increment, ``inverse(T_previous) @ T_current``.
 # search integrates that as ``T_t = T_{t-1} @ delta_t`` from the neutral EEF.
+# Robot world is x forward, y left, z up. The home tool is x left, y back, z up.
+# The previous map sent handle +x/+y/+z to world forward/right/up. This map
+# turns that result so down goes forward, forward goes right, and right goes up:
+# handle +x to tool -x (world right), handle +y to tool +z (world up), and
+# handle +z to tool +y (world back). ``M`` is symmetric and ``M @ M = I``.
+_HANDLE_TO_TOOL = np.array(
+  [
+    [-1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0],
+    [0.0, 1.0, 0.0],
+  ]
+)
 _DEFAULT_EEF = {
   "left_pose": "left_wrist",
   "right_pose": "right_wrist",
 }
 _POSE_COLUMNS = ("x", "y", "z", "qw", "qx", "qy", "qz")
 _COLUMN_ALIASES = {"w": "qw"}
+
+
+class TimestampError(ValueError):
+  """An episode clock cannot be used. The episode is skipped, not saved."""
 
 
 def parse_keys(keys):
@@ -87,17 +104,35 @@ def _pose_wxyz(dataset):
   if np.any(norms < 1e-12):
     raise ValueError(f"{dataset.name} contains a zero quaternion")
   ordered[:, 3:] /= norms[:, None]
-  return ordered
+  return _align_handle(ordered)
+
+
+def _align_handle(pose):
+  """Map one ``[T, 7]`` wxyz increment from the handle frame into the tool frame."""
+  aligned = np.array(pose, dtype=np.float64, copy=True)
+  aligned[:, :3] = pose[:, :3] @ _HANDLE_TO_TOOL.T
+  mapped = np.einsum(
+    "ij,tjk,kl->til",
+    _HANDLE_TO_TOOL,
+    Rotation.from_quat(pose[:, [4, 5, 6, 3]]).as_matrix(),
+    _HANDLE_TO_TOOL,
+  )
+  quaternion = Rotation.from_matrix(mapped).as_quat()[:, [3, 0, 1, 2]]
+  quaternion *= np.where(quaternion[:, :1] < 0.0, -1.0, 1.0)
+  aligned[:, 3:] = quaternion
+  return aligned
 
 
 def _time_s(handle, frames):
   if "timestamp_ns" not in handle:
-    raise ValueError("HDF5 episode is missing timestamp_ns")
+    raise TimestampError("HDF5 episode is missing timestamp_ns")
   stamps = np.asarray(handle["timestamp_ns"][()], dtype=np.int64)
   if stamps.shape != (frames,):
-    raise ValueError(f"timestamp_ns must have shape ({frames},), got {stamps.shape}")
-  if np.any(np.diff(stamps.astype(np.float64)) <= 0):
-    raise ValueError("timestamp_ns must be strictly increasing")
+    raise TimestampError(
+      f"timestamp_ns must have shape ({frames},), got {stamps.shape}"
+    )
+  if stamps.size > 1 and np.any(stamps[1:] <= stamps[:-1]):
+    raise TimestampError("timestamp_ns must be strictly increasing")
   return (stamps - stamps[0]).astype(np.float64) * 1e-9
 
 
@@ -189,13 +224,33 @@ def trans(source, keys, output=None, *, force=False):
   A file input writes one ``.npz``. A directory input writes every top-level
   ``*.h5``, preserving the numeric file stem. Omitted ``output`` places each
   NPZ next to its HDF5 source.
+
+  An episode whose ``timestamp_ns`` is missing, the wrong length, or not
+  strictly increasing is not written. The remaining episodes are still
+  converted. Those episodes are returned in ``failures``. An output that
+  already exists is left unchanged and returned in ``skipped``, unless
+  ``force`` is set. Returns ``(written, failures, skipped)``.
   """
   pairs = parse_keys(keys)
   root, files = _h5_files(source)
-  written = []
+  written, failures, skipped = [], [], []
   for episode in files:
     destination = _destination(root, episode, output)
     if destination.resolve() == episode.resolve():
       raise ValueError(f"--output must differ from the input episode: {episode}")
-    written.append(_publish(destination, _episode(episode, pairs), force))
-  return written
+    if destination.exists() and not force:
+      skipped.append(destination)
+      continue
+    try:
+      arrays = _episode(episode, pairs)
+    except TimestampError as error:
+      failures.append(
+        {
+          "input": episode,
+          "error_type": type(error).__name__,
+          "error": str(error),
+        }
+      )
+      continue
+    written.append(_publish(destination, arrays, force))
+  return written, failures, skipped

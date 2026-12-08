@@ -370,18 +370,46 @@ def _run(args):
   return 0
 
 
+def _trans_report_path(args):
+  output = None if args.output is None else args.output.expanduser()
+  if output is not None and output.suffix.lower() == ".npz":
+    return None
+  directory = output if output is not None else args.input.expanduser()
+  if directory.is_file():
+    directory = directory.parent
+  return directory / "trans_report.json"
+
+
 def _run_trans(args):
   from .trans import trans
 
-  written = trans(args.input, args.keys, args.output, force=args.force)
-  _print_json(
-    {
-      "status": "converted",
-      "count": len(written),
-      "output": written[0] if len(written) == 1 else written,
-    }
+  written, failures, skipped = trans(
+    args.input, args.keys, args.output, force=args.force
   )
-  return 0
+  report = {
+    "status": "converted" if not failures else "completed_with_failures",
+    "total": len(written) + len(failures) + len(skipped),
+    "succeeded": len(written),
+    "skipped": len(skipped),
+    "failed": len(failures),
+    "failures": failures,
+  }
+  report_path = _trans_report_path(args)
+  if report_path is not None:
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report["report"] = str(report_path.resolve())
+    report_path.write_text(
+      json.dumps(report, ensure_ascii=False, indent=2, default=_json_default) + "\n",
+      encoding="utf-8",
+    )
+  _print_json(report)
+  if failures:
+    print(
+      f"ik_gen: {len(failures)} episode(s) failed and were skipped; "
+      f"{len(written)} written, {len(skipped)} already present.",
+      file=sys.stderr,
+    )
+  return 2 if failures else 0
 
 
 def main(argv=None):
