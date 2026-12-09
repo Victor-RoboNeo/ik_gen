@@ -6,6 +6,7 @@ import os
 import tempfile
 from pathlib import Path
 
+import h5py
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -23,11 +24,16 @@ _HANDLE_TO_TOOL = np.array(
     [0.0, 1.0, 0.0],
   ]
 )
-_DEFAULT_EEF = {
-  "left_pose": "left_wrist",
-  "right_pose": "right_wrist",
+_DEFAULT_ABS = {
+  "left_pose_abs": "left_wrist",
+  "right_pose_abs": "right_wrist",
 }
+_DEFAULT_REL = [
+  "left_pose",
+  "right_pose",
+]
 _POSE_COLUMNS = ("x", "y", "z", "qw", "qx", "qy", "qz")
+_OUTPUT_DT_S = 0.016
 _COLUMN_ALIASES = {"w": "qw"}
 
 
@@ -35,12 +41,27 @@ class TimestampError(ValueError):
   """An episode clock cannot be used. The episode is skipped, not saved."""
 
 
+def _rel_key(abs_key):
+  """Return the relative dataset paired with one absolute dataset."""
+  paired = dict(zip(_DEFAULT_ABS, _DEFAULT_REL))
+  if abs_key in paired:
+    return paired[abs_key]
+  if str(abs_key).endswith("_abs"):
+    return str(abs_key)[: -len("_abs")]
+  raise ValueError(
+    f"{abs_key} must be an absolute dataset ending in _abs; "
+    "its relative dataset is the same name without _abs"
+  )
+
+
 def parse_keys(keys):
   """Return ``(h5_dataset, eef_name)`` pairs.
 
-  ``left_pose`` and ``right_pose`` map to ``left_wrist`` and ``right_wrist``.
-  An explicit ``dataset=eef_name`` item overrides that map. A bracketed list
-  such as ``[left_pose, right_pose]`` is accepted as one argument.
+  ``left_pose_abs`` and ``right_pose_abs`` map to ``left_wrist`` and
+  ``right_wrist``. An explicit ``dataset=eef_name`` item overrides that map.
+  A bracketed list such as ``[left_pose_abs, right_pose_abs]`` is accepted
+  as one argument. Each absolute dataset is later read with its relative
+  pair (``left_pose_abs`` with ``left_pose``).
   """
   if isinstance(keys, str):
     keys = [keys]
@@ -56,13 +77,13 @@ def parse_keys(keys):
       key, name = (side.strip() for side in part.split("=", 1))
       if not key or not name:
         raise ValueError(f"Invalid key mapping: {part!r}")
-    elif part not in _DEFAULT_EEF:
-      known = ", ".join(sorted(_DEFAULT_EEF))
+    elif part not in _DEFAULT_ABS:
+      known = ", ".join(sorted(_DEFAULT_ABS))
       raise ValueError(
         f"Unknown h5 key {part!r}. Use {known}, or dataset=eef_name."
       )
     else:
-      key, name = part, _DEFAULT_EEF[part]
+      key, name = part, _DEFAULT_ABS[part]
     parsed.append((key, name))
   if len({key for key, _ in parsed}) != len(parsed):
     raise ValueError("HDF5 keys must be unique")
@@ -86,7 +107,7 @@ def _columns(dataset):
   return names
 
 
-def _pose_wxyz(dataset):
+def _ordered_pose(dataset):
   """Reorder one ``[T, 7]`` pose dataset into ``x,y,z,qw,qx,qy,qz``."""
   pose = np.asarray(dataset[()], dtype=np.float64)
   if pose.ndim != 2 or pose.shape[1] != 7:
@@ -104,7 +125,68 @@ def _pose_wxyz(dataset):
   if np.any(norms < 1e-12):
     raise ValueError(f"{dataset.name} contains a zero quaternion")
   ordered[:, 3:] /= norms[:, None]
-  return _align_handle(ordered)
+  return ordered
+
+
+def _rotation_deg(quaternion_wxyz):
+  """Angle of each wxyz quaternion, in degrees."""
+  cosine = np.clip(np.abs(quaternion_wxyz[..., 0]), 0.0, 1.0)
+  return np.degrees(2.0 * np.arccos(cosine))
+
+
+def _piece_counts(distance_m, angle_deg, max_distance_m, max_angle_deg):
+  """How many equal pieces keep one delta inside both limits.
+
+  8 cm against 3 cm needs 3 pieces, and 20 degrees against 6 degrees needs 4.
+  The larger count is used, so every piece stays within both limits.
+  """
+  position = np.ceil(np.asarray(distance_m, dtype=np.float64) / max_distance_m - 1e-12)
+  angle = np.ceil(np.asarray(angle_deg, dtype=np.float64) / max_angle_deg - 1e-12)
+  return np.maximum(1, np.maximum(position, angle)).astype(int)
+
+
+def _split_delta(pose, count):
+  """Divide one wxyz increment into ``count`` equal translation and rotation steps."""
+  count = int(count)
+  if count == 1:
+    return pose[None, :]
+  step = Rotation.from_rotvec(Rotation.from_quat(pose[[4, 5, 6, 3]]).as_rotvec() / count)
+  quaternion = step.as_quat()[[3, 0, 1, 2]]
+  quaternion *= -1.0 if quaternion[0] < 0.0 else 1.0
+  pieces = np.repeat(pose[None, :], count, axis=0)
+  pieces[:, :3] = pose[:3] / count
+  pieces[:, 3:] = quaternion
+  return pieces
+
+
+def _expand_deltas(relatives, max_distance_m, max_angle_deg):
+  """Split each timestep by the hand that needs the most pieces."""
+  counts = np.ones(len(relatives[0]), dtype=int)
+  for relative in relatives:
+    distance = np.linalg.norm(relative[:, :3], axis=1)
+    counts = np.maximum(
+      counts,
+      _piece_counts(distance, _rotation_deg(relative[:, 3:]), max_distance_m, max_angle_deg),
+    )
+  expanded = []
+  for relative in relatives:
+    parts = [_split_delta(relative[index], counts[index]) for index in range(len(relative))]
+    expanded.append(np.concatenate(parts, axis=0))
+  return expanded
+
+
+def _relative_from_absolute(absolute, relative):
+  """Rebuild increments from absolute poses. Frame 0 keeps the logged increment."""
+  result = np.array(relative, dtype=np.float64, copy=True)
+  if len(absolute) < 2:
+    return result
+  previous = Rotation.from_quat(absolute[:-1, [4, 5, 6, 3]])
+  current = Rotation.from_quat(absolute[1:, [4, 5, 6, 3]])
+  result[1:, :3] = previous.inv().apply(absolute[1:, :3] - absolute[:-1, :3])
+  quaternion = (previous.inv() * current).as_quat()[:, [3, 0, 1, 2]]
+  quaternion *= np.where(quaternion[:, :1] < 0.0, -1.0, 1.0)
+  result[1:, 3:] = quaternion
+  return result
 
 
 def _align_handle(pose):
@@ -136,21 +218,35 @@ def _time_s(handle, frames):
   return (stamps - stamps[0]).astype(np.float64) * 1e-9
 
 
-def _episode(path, pairs):
-  import h5py
-
+def _episode(path, pairs, threshold_cm=None, rotation_deg=None):
+  limits = None
+  if threshold_cm is not None:
+    limits = (float(threshold_cm) / 100.0, float(rotation_deg))
   with h5py.File(path, "r") as handle:
-    missing = [key for key, _ in pairs if key not in handle]
+    needed = [name for key, _ in pairs for name in (key, _rel_key(key))]
+    missing = [name for name in needed if name not in handle]
     if missing:
       raise ValueError(f"{path} is missing datasets: {missing}")
-    poses = [_pose_wxyz(handle[key]) for key, _ in pairs]
-    frames = {array.shape[0] for array in poses}
+    relatives = []
+    for key, _name in pairs:
+      absolute = _ordered_pose(handle[key])
+      relative = _ordered_pose(handle[_rel_key(key)])
+      if absolute.shape != relative.shape:
+        raise ValueError(f"{path} {key} and {_rel_key(key)} have different shapes")
+      relatives.append(relative if limits is not None else _relative_from_absolute(absolute, relative))
+    frames = {array.shape[0] for array in relatives}
     if len(frames) != 1:
       raise ValueError(f"{path} pose datasets have different frame counts")
     count = frames.pop()
     if count < 1:
       raise ValueError(f"{path} has no frames")
-    time_s = _time_s(handle, count)
+    logged_time = _time_s(handle, count)
+    if limits is not None:
+      relatives = _expand_deltas(relatives, *limits)
+      time_s = np.arange(len(relatives[0]), dtype=np.float64) * _OUTPUT_DT_S
+    else:
+      time_s = logged_time
+    poses = [_align_handle(relative) for relative in relatives]
   return {
     "eef_names": np.asarray([name for _, name in pairs], dtype=str),
     "eef_poses": np.stack(poses, axis=1),
@@ -218,12 +314,19 @@ def _publish(output, arrays, force):
   return output
 
 
-def trans(source, keys, output=None, *, force=False):
+def trans(source, keys, output=None, *, force=False, threshold_cm=None, rotation_deg=None):
   """Write one NPZ per HDF5 episode.
 
   A file input writes one ``.npz``. A directory input writes every top-level
   ``*.h5``, preserving the numeric file stem. Omitted ``output`` places each
   NPZ next to its HDF5 source.
+
+  With both limits set, each relative delta is split into equal pieces. The
+  piece count is the larger of ``ceil(distance / threshold_cm)`` and
+  ``ceil(angle / rotation_deg)``, shared by both hands at that step. An 8 cm,
+  20 degree delta against 3 cm and 6 degrees becomes four pieces. After every
+  split, timestamps restart at the first sample and advance by 16 ms. Omit
+  both limits to keep the logged increments and timestamps.
 
   An episode whose ``timestamp_ns`` is missing, the wrong length, or not
   strictly increasing is not written. The remaining episodes are still
@@ -231,6 +334,11 @@ def trans(source, keys, output=None, *, force=False):
   already exists is left unchanged and returned in ``skipped``, unless
   ``force`` is set. Returns ``(written, failures, skipped)``.
   """
+  if (threshold_cm is None) != (rotation_deg is None):
+    raise ValueError("threshold_cm and rotation_deg must be given together")
+  for name, value in (("threshold_cm", threshold_cm), ("rotation_deg", rotation_deg)):
+    if value is not None and (not np.isfinite(value) or value <= 0):
+      raise ValueError(f"{name} must be finite and positive")
   pairs = parse_keys(keys)
   root, files = _h5_files(source)
   written, failures, skipped = [], [], []
@@ -242,7 +350,7 @@ def trans(source, keys, output=None, *, force=False):
       skipped.append(destination)
       continue
     try:
-      arrays = _episode(episode, pairs)
+      arrays = _episode(episode, pairs, threshold_cm, rotation_deg)
     except TimestampError as error:
       failures.append(
         {

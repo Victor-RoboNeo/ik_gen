@@ -121,6 +121,18 @@ def _parser():
     help="Output .npz for one file, or a directory for a folder of episodes",
   )
   convert.add_argument("--force", action="store_true", help="Replace an existing output")
+  convert.add_argument(
+    "--threshold-cm",
+    type=float,
+    default=None,
+    help="Smooth a step, and one frame on either side, when distance or angle exceeds this",
+  )
+  convert.add_argument(
+    "--rotation-deg",
+    type=float,
+    default=None,
+    help="Smooth a step, and one frame on either side, when distance or angle exceeds this",
+  )
   return parser
 
 
@@ -384,7 +396,12 @@ def _run_trans(args):
   from .trans import trans
 
   written, failures, skipped = trans(
-    args.input, args.keys, args.output, force=args.force
+    args.input,
+    args.keys,
+    args.output,
+    force=args.force,
+    threshold_cm=args.threshold_cm,
+    rotation_deg=args.rotation_deg,
   )
   report = {
     "status": "converted" if not failures else "completed_with_failures",
