@@ -7,30 +7,14 @@ import unittest
 from pathlib import Path
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 from omnik.ik_gen.trajectory import load_trajectory, normalize_eef_trajectory
 from omnik.ik_gen.trans import parse_keys, trans
 
 
-def _integrate(relative):
-  """Absolute xyzw poses whose steps from frame 1 match ``relative``."""
-  absolute = np.zeros_like(relative)
-  absolute[0, 6] = 1.0
-  position = np.zeros(3)
-  rotation = Rotation.identity()
-  for index in range(1, len(relative)):
-    position = position + rotation.apply(relative[index, :3])
-    rotation = rotation * Rotation.from_quat(relative[index, 3:])
-    absolute[index, :3] = position
-    absolute[index, 3:] = rotation.as_quat()
-  return absolute
-
-
-def _write_hand(handle, abs_name, rel_name, relative):
-  for name, data in ((abs_name, _integrate(relative)), (rel_name, relative)):
-    dataset = handle.create_dataset(name, data=data)
-    dataset.attrs["columns"] = "x,y,z,qx,qy,qz,qw"
+def _write_hand(handle, name, relative):
+  dataset = handle.create_dataset(name, data=relative)
+  dataset.attrs["columns"] = "x,y,z,qx,qy,qz,qw"
 
 
 class _Anchor:
@@ -50,8 +34,8 @@ class _Anchor:
 class TransTests(unittest.TestCase):
   def test_parse_keys_accepts_a_bracket_list(self):
     self.assertEqual(
-      parse_keys(["[left_pose_abs, right_pose_abs]"]),
-      [("left_pose_abs", "left_wrist"), ("right_pose_abs", "right_wrist")],
+      parse_keys(["[left_pose, right_pose]"]),
+      [("left_pose", "left_wrist"), ("right_pose", "right_wrist")],
     )
 
   def test_h5_directory_becomes_relative_search_npz(self):
@@ -67,11 +51,11 @@ class TransTests(unittest.TestCase):
       source = root / "in"
       source.mkdir()
       with h5py.File(source / "3.h5", "w") as handle:
-        _write_hand(handle, "left_pose_abs", "left_pose", poses)
-        _write_hand(handle, "right_pose_abs", "right_pose", poses)
+        _write_hand(handle, "left_pose", poses)
+        _write_hand(handle, "right_pose", poses)
         handle.create_dataset("timestamp_ns", data=np.asarray([10, 40], dtype=np.int64))
       written, failures, skipped = trans(
-        source, ["left_pose_abs", "right_pose_abs"], root / "out"
+        source, ["left_pose", "right_pose"], root / "out"
       )
       self.assertEqual(failures, [])
       self.assertEqual(skipped, [])
@@ -107,12 +91,12 @@ class TransTests(unittest.TestCase):
     with tempfile.TemporaryDirectory() as directory:
       root = Path(directory)
       with h5py.File(root / "1.h5", "w") as handle:
-        _write_hand(handle, "right_pose_abs", "right_pose", poses)
+        _write_hand(handle, "right_pose", poses)
         handle.create_dataset(
           "timestamp_ns", data=np.arange(len(poses), dtype=np.int64)
         )
       written, failures, skipped = trans(
-        root / "1.h5", ["right_pose_abs"], root / "1.npz"
+        root / "1.h5", ["right_pose"], root / "1.npz"
       )
       self.assertEqual(failures, [])
       self.assertEqual(skipped, [])
@@ -135,11 +119,11 @@ class TransTests(unittest.TestCase):
       for name, stamps in (("1", [10]), ("2", [30, 20])):
         with h5py.File(source / f"{name}.h5", "w") as handle:
           relative = np.repeat(pose, len(stamps), axis=0)
-          _write_hand(handle, "left_pose_abs", "left_pose", relative)
-          _write_hand(handle, "right_pose_abs", "right_pose", relative)
+          _write_hand(handle, "left_pose", relative)
+          _write_hand(handle, "right_pose", relative)
           handle.create_dataset("timestamp_ns", data=np.asarray(stamps, dtype=np.int64))
       written, failures, skipped = trans(
-        source, ["left_pose_abs", "right_pose_abs"], root / "out"
+        source, ["left_pose", "right_pose"], root / "out"
       )
       self.assertEqual([path.name for path in written], ["1.npz"])
       self.assertEqual(skipped, [])
@@ -147,7 +131,7 @@ class TransTests(unittest.TestCase):
       self.assertTrue(str(failures[0]["input"]).endswith("2.h5"))
       self.assertEqual(failures[0]["error"], "timestamp_ns must be strictly increasing")
       written_again, failures_again, skipped_again = trans(
-        source, ["left_pose_abs", "right_pose_abs"], root / "out"
+        source, ["left_pose", "right_pose"], root / "out"
       )
       self.assertEqual(written_again, [])
       self.assertEqual([path.name for path in skipped_again], ["1.npz"])
@@ -165,12 +149,12 @@ class TransTests(unittest.TestCase):
     with tempfile.TemporaryDirectory() as directory:
       root = Path(directory)
       with h5py.File(root / "1.h5", "w") as handle:
-        _write_hand(handle, "left_pose_abs", "left_pose", relative)
-        _write_hand(handle, "right_pose_abs", "right_pose", relative)
+        _write_hand(handle, "left_pose", relative)
+        _write_hand(handle, "right_pose", relative)
         handle.create_dataset("timestamp_ns", data=np.asarray([10, 50], dtype=np.int64))
       written, failures, skipped = trans(
         root / "1.h5",
-        ["left_pose_abs", "right_pose_abs"],
+        ["left_pose", "right_pose"],
         root / "1.npz",
         threshold_cm=3,
         rotation_deg=6,
